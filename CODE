@@ -1,0 +1,952 @@
+# %%
+MODE = "FULL"   
+
+CFG = {
+    "QUICK": dict(n_repeats=1, tune_rho=False, lc_repeats=1),
+    "FULL":  dict(n_repeats=5, tune_rho=True,  lc_repeats=2),
+}[MODE]
+
+SEED = 42
+N_FOLDS = 10
+INNER_FOLDS = 5
+RHO_DEFAULT = 0.3
+RHO_GRID = [0.2, 0.3, 0.5]
+TUNE_FOLDS = 3
+VOTE_DROPOUT = 0.2
+TAUS = [0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 0.99]
+BUDGETS = [i / 20 for i in range(21)]
+N_JOBS = -1
+RUN_DEFER_ABLATION = True
+REF = "DFIV-Net v3 (final)"
+
+import os, glob, re, time, math, copy, itertools, warnings
+warnings.filterwarnings("ignore")
+
+OUT_DIR = "/kaggle/working/outputs" if os.path.isdir("/kaggle/working") else os.path.abspath("outputs")
+FIG_DIR = os.path.join(OUT_DIR, "figures")
+os.makedirs(FIG_DIR, exist_ok=True)
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from joblib import Parallel, delayed
+from scipy import stats
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.metrics import accuracy_score, f1_score, recall_score, confusion_matrix, mutual_info_score
+from sklearn.pipeline import make_pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.decomposition import PCA
+
+try:
+    from xgboost import XGBClassifier
+    HAS_XGB = True
+except ImportError:
+    HAS_XGB = False
+
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+sns.set_theme(style="whitegrid")
+plt.rcParams.update({"figure.dpi": 110, "savefig.dpi": 150,
+                     "axes.spines.top": False, "axes.spines.right": False})
+BLUE, GREY, ORANGE = "#1f5fa8", "#9a9a9a", "#e08a3c"
+
+
+def savefig(name):
+    plt.savefig(os.path.join(FIG_DIR, name), bbox_inches="tight")
+
+
+print(MODE, CFG, "| xgboost:", HAS_XGB)
+
+
+# %% load data
+def drop_index_cols(d):
+    keep = [c for c in d.columns if not re.match(r"^(unnamed.*|id|index)$", str(c).strip().lower())]
+    return d[keep]
+
+
+def find_csv():
+    paths = []
+    for root in ["/kaggle/input", os.environ.get("DERM_INPUT", ""), "."]:
+        if root and os.path.isdir(root):
+            paths += glob.glob(os.path.join(root, "**", "*.csv"), recursive=True)
+    for p in sorted(paths):
+        try:
+            if drop_index_cols(pd.read_csv(p, nrows=5)).shape[1] == 35:
+                return p
+        except Exception:
+            pass
+    raise FileNotFoundError("dataset dermatology tidak ketemu")
+
+
+CSV_PATH = find_csv()
+raw = drop_index_cols(pd.read_csv(CSV_PATH, na_values=["?", " ?", "? "]))
+
+UCI_NAMES = ["erythema", "scaling", "definite_borders", "itching", "koebner_phenomenon", "polygonal_papules",
+             "follicular_papules", "oral_mucosal_involvement", "knee_and_elbow_involvement", "scalp_involvement",
+             "family_history", "melanin_incontinence", "eosinophils_in_the_infiltrate", "pnl_infiltrate",
+             "fibrosis_of_the_papillary_dermis", "exocytosis", "acanthosis", "hyperkeratosis", "parakeratosis",
+             "clubbing_of_the_rete_ridges", "elongation_of_the_rete_ridges", "thinning_of_the_suprapapillary_epidermis",
+             "spongiform_pustule", "munro_microabcess", "focal_hypergranulosis", "disappearance_of_the_granular_layer",
+             "vacuolisation_and_damage_of_basal_layer", "spongiosis", "saw_tooth_appearance_of_retes",
+             "follicular_horn_plug", "perifollicular_parakeratosis", "inflammatory_monoluclear_infiltrate",
+             "band_like_infiltrate", "age"]
+
+df = raw.copy()
+norm = [re.sub(r"[^a-z0-9]+", "_", str(c).lower()).strip("_") for c in df.columns]
+tcol = next((i for i, c in enumerate(norm) if c in ("class", "target", "label", "diagnosis")), len(norm) - 1)
+df = df.iloc[:, [i for i in range(df.shape[1]) if i != tcol] + [tcol]]
+df.columns = UCI_NAMES + ["class"]
+df = df.apply(pd.to_numeric, errors="coerce")
+
+CLASS_NAMES = {1: "psoriasis", 2: "seborrheic dermatitis", 3: "lichen planus",
+               4: "pityriasis rosea", 5: "chronic dermatitis", 6: "pityriasis rubra pilaris"}
+FEATURES = UCI_NAMES
+CLIN_NAMES = UCI_NAMES[:11] + ["age"]
+HISTO_NAMES = UCI_NAMES[11:33]
+CLIN = [FEATURES.index(c) for c in CLIN_NAMES]
+HISTO = [FEATURES.index(c) for c in HISTO_NAMES]
+
+score_cols = [c for c in FEATURES if c not in ("age", "family_history")]
+assert df[score_cols].max().max() <= 3 and df["family_history"].max() <= 1
+assert df["age"].max() > 3
+
+X_all = df[FEATURES].values.astype(float)
+y_all = df["class"].values.astype(int)
+print(df.shape, CSV_PATH)
+df.head()
+
+# %% EDA
+miss = df.isna().sum()
+print(miss[miss > 0])
+print("total missing:", int(miss.sum()), f"({miss.sum() / df.size:.2%})")
+print("duplikat:", df.duplicated().sum())
+df.describe().T.round(2)
+
+# %%
+cnt = df["class"].map(CLASS_NAMES).value_counts()
+fig, ax = plt.subplots(figsize=(7.5, 3.6))
+bars = ax.barh(cnt.index[::-1], cnt.values[::-1],
+               color=[BLUE if v == cnt.min() else GREY for v in cnt.values[::-1]])
+for b, v in zip(bars, cnt.values[::-1]):
+    ax.text(v + 1, b.get_y() + b.get_height() / 2, f"{v} ({v / len(df):.0%})", va="center", fontsize=9)
+ax.set_xlabel("Jumlah pasien")
+ax.set_title(f"Distribusi kelas (imbalance {cnt.max() / cnt.min():.1f}:1)", loc="left")
+plt.tight_layout(); savefig("eda_class_distribution.png"); plt.show()
+
+# %%
+order = [CLASS_NAMES[k] for k in sorted(CLASS_NAMES)]
+fig, axes = plt.subplots(1, 2, figsize=(11, 3.8))
+sns.histplot(df["age"].dropna(), bins=25, color=GREY, ax=axes[0])
+axes[0].set_title("Distribusi usia", loc="left")
+sns.boxplot(x=df["age"], y=df["class"].map(CLASS_NAMES), order=order, color="#dfe8f3", ax=axes[1])
+axes[1].set_title("Usia per penyakit", loc="left"); axes[1].set_ylabel("")
+plt.tight_layout(); savefig("eda_age.png"); plt.show()
+print(df.loc[df["age"].isna(), "class"].map(CLASS_NAMES).value_counts().to_dict())
+
+# %%
+mean_by_class = df.groupby("class")[FEATURES[:-1]].mean().T
+mean_by_class.columns = [CLASS_NAMES[c] for c in mean_by_class.columns]
+fig, ax = plt.subplots(figsize=(9, 11))
+sns.heatmap(mean_by_class, cmap="Blues", vmin=0, vmax=3, annot=True, fmt=".1f",
+            annot_kws={"size": 7}, cbar_kws={"label": "rata-rata skor"}, ax=ax)
+ax.axhline(11, color="black", lw=1.5)
+ax.set_title("Rata-rata skor fitur per penyakit", loc="left")
+plt.tight_layout(); savefig("eda_mean_score_heatmap.png"); plt.show()
+
+# %%
+mi = {}
+for c in FEATURES:
+    v = pd.qcut(df[c], 4, labels=False, duplicates="drop") if c == "age" else df[c]
+    ok = v.notna()
+    mi[c] = mutual_info_score(df.loc[ok, "class"], v[ok])
+mi = pd.Series(mi).sort_values()
+
+fig, ax = plt.subplots(figsize=(8, 9))
+ax.barh(mi.index, mi.values, color=[BLUE if c in HISTO_NAMES else ORANGE for c in mi.index])
+ax.set_xlabel("Mutual information (nats)")
+ax.set_title("Biru = histopatologi, oranye = klinis", loc="left")
+plt.tight_layout(); savefig("eda_mutual_information.png"); plt.show()
+print(f"MI klinis {mi[CLIN_NAMES].mean():.3f} | histopatologi {mi[HISTO_NAMES].mean():.3f}")
+
+# %%
+corr = df[FEATURES].corr(method="spearman")
+fig, ax = plt.subplots(figsize=(11, 9))
+sns.heatmap(corr, cmap="RdBu_r", center=0, vmin=-1, vmax=1,
+            xticklabels=True, yticklabels=True, ax=ax)
+ax.tick_params(labelsize=6.5)
+plt.tight_layout(); savefig("eda_correlation.png"); plt.show()
+pairs = corr.where(np.triu(np.ones(corr.shape, bool), 1)).stack().abs().sort_values(ascending=False)
+print(pairs.head(8).round(2))
+
+# %%
+Xi = SimpleImputer(strategy="median").fit_transform(X_all)
+pal = sns.color_palette("tab10", 6)
+fig, axes = plt.subplots(1, 2, figsize=(12, 4.8))
+for ax, cols, title in [(axes[0], CLIN, "Klinis saja"),
+                        (axes[1], list(range(len(FEATURES))), "Klinis + histopatologi")]:
+    Z = PCA(2, random_state=SEED).fit_transform(StandardScaler().fit_transform(Xi[:, cols]))
+    for k in sorted(CLASS_NAMES):
+        ax.scatter(Z[y_all == k, 0], Z[y_all == k, 1], s=14, alpha=0.75, color=pal[k - 1], label=CLASS_NAMES[k])
+    ax.set_title(title, loc="left")
+axes[1].legend(fontsize=8)
+plt.tight_layout(); savefig("eda_pca.png"); plt.show()
+
+# %%
+score_feats = [c for c in FEATURES if c != "age"]
+zero = (df[score_feats] == 0).mean().sort_values(ascending=False) * 100
+print(f"nol: {zero.mean():.1f}% | klinis {zero[CLIN_NAMES[:-1]].mean():.1f}% | "
+      f"histo {zero[HISTO_NAMES].mean():.1f}%")
+fig, ax = plt.subplots(figsize=(8, 8.5))
+ax.barh(zero.index[::-1], zero.values[::-1],
+        color=[BLUE if c in HISTO_NAMES else ORANGE for c in zero.index[::-1]])
+ax.set_xlabel("% pasien dengan skor 0"); ax.set_xlim(0, 100)
+plt.tight_layout(); savefig("eda_zero_share.png"); plt.show()
+
+
+# %% model
+class VFI5:
+    def fit(self, X, y):
+        self.classes_ = np.unique(y)
+        C = len(self.classes_)
+        yi = np.searchsorted(self.classes_, y)
+        n_c = np.bincount(yi, minlength=C).astype(float)
+        self.ends_, self.votes_ = [], []
+        for f in range(X.shape[1]):
+            col = X[:, f]
+            ok = ~np.isnan(col)
+            ends = set()
+            for c in range(C):
+                v = col[ok & (yi == c)]
+                if len(v):
+                    ends.update([v.min(), v.max()])
+            ends = np.array(sorted(ends))
+            cnt = np.zeros((2 * len(ends) + 1, C))
+            np.add.at(cnt, (self._idx(col[ok], ends), yi[ok]), 1)
+            v = cnt / n_c
+            s = v.sum(1, keepdims=True)
+            self.ends_.append(ends)
+            self.votes_.append(np.divide(v, s, out=np.zeros_like(v), where=s > 0))
+        return self
+
+    @staticmethod
+    def _idx(x, ends):
+        pos = np.searchsorted(ends, x)
+        exact = (pos < len(ends)) & (ends[np.minimum(pos, len(ends) - 1)] == x)
+        return np.where(exact, 2 * pos + 1, 2 * pos)
+
+    def predict(self, X):
+        S = np.zeros((len(X), len(self.classes_)))
+        for f in range(X.shape[1]):
+            col = X[:, f]
+            ok = ~np.isnan(col)
+            S[ok] += self.votes_[f][self._idx(col[ok], self.ends_[f])]
+        return self.classes_[S.argmax(1)]
+
+
+class DFIVNet(nn.Module):
+    def __init__(self, n_features, n_classes, n_intervals=4):
+        super().__init__()
+        Fn, M, C = n_features, n_intervals, n_classes
+        self.centre = nn.Parameter(torch.zeros(Fn, M))
+        self.log_halfw = nn.Parameter(torch.zeros(Fn, M))
+        self.log_tau = nn.Parameter(torch.full((Fn, 1), math.log(0.03)))
+        self.vote_logits = nn.Parameter(torch.zeros(Fn, M, C))
+        self.alpha = nn.Parameter(torch.zeros(Fn))
+        self.log_gamma = nn.Parameter(torch.tensor(math.log(5.0)))
+        # defer head, cuma dipakai di ablasi
+        self.u = nn.Parameter(torch.zeros(Fn, M))
+        self.alpha_d = nn.Parameter(torch.zeros(Fn))
+        self.beta = nn.Parameter(torch.tensor(1.0))
+        self.bias_d = nn.Parameter(torch.tensor(0.0))
+
+    def membership(self, x):
+        h = F.softplus(self.log_halfw) + 1e-3
+        tau = torch.exp(self.log_tau)
+        x = x.unsqueeze(-1)
+        return torch.sigmoid((x - (self.centre - h)) / tau) * torch.sigmoid(((self.centre + h) - x) / tau)
+
+    def feature_votes(self, x):
+        mu = self.membership(x) + 1e-6
+        return torch.einsum("bfm,fmc->bfc", mu, torch.softmax(self.vote_logits, -1)) / mu.sum(-1, keepdim=True)
+
+    def forward(self, x, mask, feat_drop=0.0):
+        V = self.feature_votes(x)
+        m = mask.float()
+        if self.training and feat_drop > 0:
+            m2 = m * (torch.rand_like(m) > feat_drop).float()
+            empty = m2.sum(1) == 0
+            m2[empty] = m[empty]
+            m = m2
+        wm = torch.softmax(self.alpha, 0) * m
+        S = (wm.unsqueeze(-1) * V).sum(1) / wm.sum(1, keepdim=True).clamp_min(1e-8)
+        return torch.exp(self.log_gamma) * torch.log(S + 1e-6)
+
+    def defer_logit(self, x, mask):
+        mu = self.membership(x) + 1e-6
+        ubar = (mu * self.u).sum(-1) / mu.sum(-1)
+        wm = torch.softmax(self.alpha_d, 0) * mask.float()
+        return self.beta * (wm * ubar).sum(1) / wm.sum(1).clamp_min(1e-8) + self.bias_d
+
+    @torch.no_grad()
+    def init_from_data(self, X, mask, y, C):
+        Fn, M = self.centre.shape
+        for f in range(Fn):
+            col = X[mask[:, f], f]
+            if len(torch.unique(col)) <= M:
+                cs, hw = torch.linspace(0, 1, M), torch.full((M,), 0.5 / (M - 1))
+            else:
+                q = torch.quantile(col, torch.linspace(0, 1, M + 1))
+                cs, hw = (q[:-1] + q[1:]) / 2, (q[1:] - q[:-1]) / 2 + 1e-2
+            self.centre[f] = cs
+            self.log_halfw[f] = torch.log(torch.expm1(hw.clamp_min(2e-3)))
+        mu = self.membership(X) * mask.unsqueeze(-1)
+        Y = F.one_hot(y, C).float()
+        cnt = torch.einsum("bfm,bc->fmc", mu, Y) / Y.sum(0).clamp_min(1)
+        p = (cnt + 1e-2) / (cnt + 1e-2).sum(-1, keepdim=True)
+        self.vote_logits.copy_(torch.log(p))
+
+
+class DFIVClassifier:
+    def __init__(self, n_intervals=4, epochs=400, lr=0.05, weight_decay=1e-4, feat_drop=VOTE_DROPOUT,
+                 group_drop=0.0, group_idx=None, class_balanced=True, learn_intervals=True, seed=0):
+        self.n_intervals, self.epochs, self.lr, self.weight_decay = n_intervals, epochs, lr, weight_decay
+        self.feat_drop, self.group_drop, self.group_idx = feat_drop, group_drop, group_idx
+        self.class_balanced, self.learn_intervals, self.seed = class_balanced, learn_intervals, seed
+
+    def _t(self, X):
+        Xs = (X - self.min_) / self.rng_
+        return torch.tensor(np.nan_to_num(Xs), dtype=torch.float32), torch.tensor(~np.isnan(Xs))
+
+    def fit(self, X, y):
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        self.classes_ = np.unique(y)
+        C = len(self.classes_)
+        yi = torch.tensor(np.searchsorted(self.classes_, y))
+        self.min_ = np.nanmin(X, 0)
+        mx = np.nanmax(X, 0)
+        self.rng_ = np.where(mx - self.min_ > 0, mx - self.min_, 1.0)
+        Xt, mt = self._t(X)
+
+        cw = None
+        if self.class_balanced:
+            n = torch.bincount(yi, minlength=C).float()
+            cw = n.sum() / (C * n)
+
+        net = DFIVNet(X.shape[1], C, self.n_intervals)
+        net.init_from_data(Xt, mt, yi, C)
+        params = [net.vote_logits, net.alpha, net.log_gamma]
+        if self.learn_intervals:
+            params += [net.centre, net.log_halfw, net.log_tau]
+        opt = torch.optim.Adam(params, lr=self.lr, weight_decay=self.weight_decay)
+        sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, self.epochs)
+
+        grp = torch.zeros(X.shape[1], dtype=torch.bool)
+        if self.group_idx is not None:
+            grp[list(self.group_idx)] = True
+
+        net.train()
+        for _ in range(self.epochs):
+            opt.zero_grad()
+            m_in = mt
+            if self.group_drop > 0:
+                m_in = mt & ~((torch.rand(len(yi), 1) < self.group_drop) & grp)
+            loss = F.cross_entropy(net(Xt, m_in, self.feat_drop), yi, weight=cw)
+            loss.backward()
+            opt.step()
+            sch.step()
+        net.eval()
+        self.net_ = net
+        return self
+
+    def fit_defer(self, X_clin, z, epochs=300, lr=0.05, weight_decay=1e-3):
+        net = self.net_
+        Xt, mt = self._t(X_clin)
+        zt = torch.tensor(z, dtype=torch.float32)
+        with torch.no_grad():
+            pbar = zt.mean().clamp(1e-3, 1 - 1e-3)
+            net.bias_d.fill_(float(torch.log(pbar / (1 - pbar))))
+        opt = torch.optim.Adam([net.u, net.alpha_d, net.beta, net.bias_d], lr=lr, weight_decay=weight_decay)
+        for _ in range(epochs):
+            opt.zero_grad()
+            F.binary_cross_entropy_with_logits(net.defer_logit(Xt, mt), zt).backward()
+            opt.step()
+        return self
+
+    @torch.no_grad()
+    def predict_proba(self, X):
+        Xt, mt = self._t(X)
+        return torch.softmax(self.net_(Xt, mt), -1).numpy()
+
+    def predict(self, X):
+        return self.classes_[self.predict_proba(X).argmax(1)]
+
+    @torch.no_grad()
+    def defer_proba(self, X):
+        Xt, mt = self._t(X)
+        return torch.sigmoid(self.net_.defer_logit(Xt, mt)).numpy()
+
+    @torch.no_grad()
+    def feature_weights(self):
+        return torch.softmax(self.net_.alpha, 0).numpy()
+
+    @torch.no_grad()
+    def vote_profile(self, f, grid):
+        g = (np.asarray(grid, float) - self.min_[f]) / self.rng_[f]
+        x = torch.zeros(len(g), len(self.min_))
+        x[:, f] = torch.tensor(g, dtype=torch.float32)
+        return self.net_.feature_votes(x)[:, f].numpy()
+
+    @torch.no_grad()
+    def contributions(self, x_row):
+        Xt, mt = self._t(x_row[None, :])
+        V = self.net_.feature_votes(Xt)[0].numpy()
+        w = self.feature_weights() * mt[0].numpy()
+        return (w[:, None] * V) / w.sum()
+
+
+def make_dfiv(rho, seed, **kw):
+    cfg = dict(group_drop=rho, group_idx=HISTO, learn_intervals=False)
+    cfg.update(kw)
+    return DFIVClassifier(seed=seed, **cfg)
+
+
+def hide_histo(X):
+    Z = X.copy()
+    Z[:, HISTO] = np.nan
+    return Z
+
+
+print("parameter:", sum(p.numel() for p in DFIVNet(len(FEATURES), 6).parameters()))
+
+
+# %% baseline
+class CategoricalNBMissing:
+    def fit(self, X, y):
+        self.c = np.unique(y)
+        C = len(self.c)
+        self.a = FEATURES.index("age")
+        self.edges = np.nanquantile(X[:, self.a], [0.25, 0.5, 0.75])
+        Z = self._disc(X)
+        yi = np.searchsorted(self.c, y)
+        self.prior = np.log(np.bincount(yi, minlength=C) / len(yi))
+        self.L = np.zeros((Z.shape[1], 4, C))
+        for f in range(Z.shape[1]):
+            ok = Z[:, f] >= 0
+            cnt = np.zeros((4, C))
+            np.add.at(cnt, (Z[ok, f], yi[ok]), 1)
+            self.L[f] = np.log((cnt + 1) / (cnt.sum(0, keepdims=True) + 4))
+        return self
+
+    def _disc(self, X):
+        Z = np.where(np.isnan(X), -1, X).astype(int)
+        col = X[:, self.a]
+        Z[:, self.a] = np.where(np.isnan(col), -1, np.searchsorted(self.edges, np.nan_to_num(col)))
+        return np.clip(Z, -1, 3)
+
+    def predict(self, X):
+        Z = self._disc(X)
+        S = np.tile(self.prior, (len(Z), 1))
+        for f in range(Z.shape[1]):
+            ok = Z[:, f] >= 0
+            S[ok] += self.L[f][Z[ok, f]]
+        return self.c[S.argmax(1)]
+
+
+class DropoutAug:
+    def __init__(self, make, k=4, p=VOTE_DROPOUT, rho=0.0, seed=0):
+        self.make, self.k, self.p, self.rho, self.seed = make, k, p, rho, seed
+
+    def _prep(self, X):
+        return np.nan_to_num((X - self.mu) / self.sd, nan=0.0)
+
+    def fit(self, X, y):
+        rng = np.random.RandomState(self.seed)
+        self.mu = np.nanmean(X, 0)
+        self.sd = np.nanstd(X, 0) + 1e-9
+        Xs, ys = [X], [y]
+        for _ in range(self.k):
+            A = X.copy()
+            A[rng.rand(*A.shape) < self.p] = np.nan
+            if self.rho > 0:
+                A[np.ix_(rng.rand(len(A)) < self.rho, HISTO)] = np.nan
+            Xs.append(A)
+            ys.append(y)
+        self.m = self.make().fit(self._prep(np.vstack(Xs)), np.concatenate(ys))
+        self.classes_ = self.m.classes_
+        return self
+
+    def predict_proba(self, X):
+        return self.m.predict_proba(self._prep(X))
+
+    def predict(self, X):
+        return self.m.predict(self._prep(X))
+
+
+class XGBWrap:
+    def __init__(self, seed=0):
+        self.m = XGBClassifier(n_estimators=300, max_depth=4, learning_rate=0.1, subsample=0.9,
+                               n_jobs=1, verbosity=0, random_state=seed)
+
+    def fit(self, X, y):
+        self.c = np.unique(y)
+        self.m.fit(X, np.searchsorted(self.c, y))
+        return self
+
+    def predict(self, X):
+        return self.c[self.m.predict(X)]
+
+
+def lr_pipe():
+    return make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), LogisticRegression(max_iter=5000))
+
+
+def make_lr():
+    return LogisticRegression(max_iter=5000)
+
+
+def make_rf():
+    return RandomForestClassifier(300, random_state=0, n_jobs=1)
+
+
+class COINSStyle:
+    def __init__(self, cal_size=0.25, seed=0):
+        self.cal_size, self.seed = cal_size, seed
+
+    def fit(self, X, y):
+        Xp, Xc, yp, yc = train_test_split(X, y, test_size=self.cal_size, stratify=y, random_state=self.seed)
+        self.m1 = lr_pipe().fit(Xp[:, CLIN], yp)
+        self.m2 = lr_pipe().fit(Xp, yp)
+        P = self.m1.predict_proba(Xc[:, CLIN])
+        self.cal = np.sort(1 - P[np.arange(len(yc)), np.searchsorted(self.m1.classes_, yc)])
+        return self
+
+    def stage1(self, X):
+        P = self.m1.predict_proba(X[:, CLIN])
+        n = len(self.cal)
+        pv = (1 + n - np.searchsorted(self.cal, 1 - P, side="left")) / (n + 1)
+        return self.m1.classes_[P.argmax(1)], np.sort(pv, 1)[:, -2]
+
+    def stage2(self, X):
+        return self.m2.predict(X)
+
+
+# %% evaluasi
+def outer_splits(n_rep):
+    out = []
+    for r in range(n_rep):
+        skf = StratifiedKFold(N_FOLDS, shuffle=True, random_state=SEED + r)
+        for k, (tr, te) in enumerate(skf.split(X_all, y_all)):
+            out.append((r, k, tr, te))
+    return out
+
+
+def corrected_ttest(a, b, n_tr=None, n_te=None):
+    # Nadeau & Bengio (2003)
+    d = np.asarray(a, float) - np.asarray(b, float)
+    k = len(d)
+    n_te = n_te or len(y_all) / N_FOLDS
+    n_tr = n_tr or len(y_all) - n_te
+    v = d.var(ddof=1)
+    if k < 2 or v == 0:
+        return np.nan, np.nan
+    t = d.mean() / np.sqrt((1 / k + n_te / n_tr) * v)
+    return t, 2 * stats.t.sf(abs(t), k - 1)
+
+
+def tune_rho(X, y, seed):
+    best, best_s = RHO_DEFAULT, -1
+    skf = StratifiedKFold(TUNE_FOLDS, shuffle=True, random_state=seed)
+    for rho in RHO_GRID:
+        s = []
+        for a, b in skf.split(X, y):
+            m = make_dfiv(rho, seed).fit(X[a], y[a])
+            s.append((np.mean(m.predict(X[b]) == y[b]) + np.mean(m.predict(hide_histo(X[b])) == y[b])) / 2)
+        if np.mean(s) > best_s:
+            best, best_s = rho, np.mean(s)
+    return best
+
+
+def crossfit_z(make, X, y, seed):
+    z = np.zeros(len(y))
+    for a, b in StratifiedKFold(INNER_FOLDS, shuffle=True, random_state=seed).split(X, y):
+        z[b] = (make().fit(X[a], y[a]).predict(X[b]) == y[b]).astype(float)
+    return z
+
+
+# %% jalankan semua fold
+REFB = "DFIV-Net v3 + ambang (usulan)"
+
+
+def run_fold(r, k, tr, te):
+    torch.set_num_threads(1)
+    s = 1000 * r + k
+    Xtr, ytr, Xte = X_all[tr], y_all[tr], X_all[te]
+    Xte_nb = hide_histo(Xte)
+    t0 = time.time()
+    A, B = {}, {}
+
+    def rec(name, m, full=True, clin=True, clin_input=None):
+        A[name] = dict(full=m.predict(Xte) if full else None,
+                       nobiopsy=m.predict(Xte_nb if clin_input is None else clin_input) if clin else None)
+
+    rho = tune_rho(Xtr, ytr, s) if CFG["tune_rho"] else RHO_DEFAULT
+    main = make_dfiv(rho, s).fit(Xtr, ytr)
+    rec(REF, main)
+    train_acc = {REF: (np.mean(main.predict(Xtr) == ytr), np.mean(main.predict(hide_histo(Xtr)) == ytr))}
+    P1 = main.predict_proba(Xte_nb)
+    p1_pred, p2_pred = main.classes_[P1.argmax(1)], main.predict(Xte)
+    B[REFB] = dict(s1=p1_pred, s2=p2_pred, score=1 - P1.max(1), pmax=P1.max(1))
+    B["Acak"] = dict(s1=p1_pred, s2=p2_pred, score=np.random.RandomState(s).rand(len(te)))
+
+    # ablasi
+    rec("Ablasi: interval dipelajari (v1)", make_dfiv(rho, s, learn_intervals=True).fit(Xtr, ytr))
+    rec("Ablasi: tanpa vote dropout", make_dfiv(rho, s, feat_drop=0.0).fit(Xtr, ytr))
+    plain = make_dfiv(rho, s, group_drop=0.0).fit(Xtr, ytr)
+    rec("Ablasi: tanpa group dropout", plain)
+    clin_only = DFIVClassifier(learn_intervals=False, seed=s).fit(Xtr[:, CLIN], ytr)
+    rec("DFIV-Net klinis saja", clin_only, full=False, clin_input=Xte[:, CLIN])
+    Pc = clin_only.predict_proba(Xte[:, CLIN])
+    B["Dua DFIV-Net terpisah + ambang"] = dict(s1=clin_only.classes_[Pc.argmax(1)], s2=plain.predict(Xte),
+                                              score=1 - Pc.max(1))
+    rec("VFI5 (asli)", VFI5().fit(Xtr, ytr))
+
+    if RUN_DEFER_ABLATION:
+        z = crossfit_z(lambda: make_dfiv(rho, s), Xtr, ytr, s)
+        D = copy.deepcopy(main).fit_defer(hide_histo(Xtr), z).defer_proba(Xte_nb)
+        B["Ablasi: + kepala rujuk D(x)"] = dict(s1=p1_pred, s2=p2_pred, score=D - P1.max(1), D=D)
+
+    # LR
+    lrgd = DropoutAug(make_lr, rho=rho, seed=s).fit(Xtr, ytr)
+    rec("LR + dropout + group dropout", lrgd)
+    train_acc["LR + dropout + group dropout"] = (np.mean(lrgd.predict(Xtr) == ytr),
+                                                 np.mean(lrgd.predict(hide_histo(Xtr)) == ytr))
+    Q1 = lrgd.predict_proba(Xte_nb)
+    B["LR + group dropout + ambang"] = dict(s1=lrgd.classes_[Q1.argmax(1)], s2=lrgd.predict(Xte),
+                                           score=1 - Q1.max(1))
+    rec("LR (34 fitur, imputasi)", lr_pipe().fit(Xtr, ytr))
+    rec("LR klinis saja", lr_pipe().fit(Xtr[:, CLIN], ytr), full=False, clin_input=Xte[:, CLIN])
+
+    co = COINSStyle(seed=s).fit(Xtr, ytr)
+    c1, second = co.stage1(Xte)
+    B["COINS-style (2 LR + conformal)"] = dict(s1=c1, s2=co.stage2(Xte), score=second)
+
+    rec("Random Forest (imputasi)", make_pipeline(SimpleImputer(strategy="median"), make_rf()).fit(Xtr, ytr))
+    rec("RF + dropout + group dropout", DropoutAug(make_rf, rho=rho, seed=s).fit(Xtr, ytr))
+    rec("SVM RBF (imputasi)",
+        make_pipeline(SimpleImputer(strategy="median"), StandardScaler(), SVC()).fit(Xtr, ytr))
+    rec("Naive Bayes kategorikal", CategoricalNBMissing().fit(Xtr, ytr))
+    if HAS_XGB:
+        rec("XGBoost (NaN native)", XGBWrap(seed=s).fit(Xtr, ytr))
+
+    return dict(rep=r, fold=k, te=te, rho=rho, A=A, B=B, train_acc=train_acc, sec=time.time() - t0)
+
+
+SPLITS = outer_splits(CFG["n_repeats"])
+t0 = time.time()
+RESULTS = Parallel(n_jobs=N_JOBS, verbose=5)(delayed(run_fold)(*sp) for sp in SPLITS)
+print(f"{len(RESULTS)} fold, {(time.time() - t0) / 60:.1f} menit")
+print("rho:", pd.Series([R["rho"] for R in RESULTS]).value_counts().to_dict())
+
+# %% eksperimen A
+rows, fold_rows = [], []
+for name in RESULTS[0]["A"]:
+    for cond in ["full", "nobiopsy"]:
+        if RESULTS[0]["A"][name][cond] is None:
+            continue
+        for rep in range(CFG["n_repeats"]):
+            Rs = [R for R in RESULTS if R["rep"] == rep]
+            yt = np.concatenate([y_all[R["te"]] for R in Rs])
+            yp = np.concatenate([R["A"][name][cond] for R in Rs])
+            rows.append(dict(model=name, cond=cond, rep=rep, acc=accuracy_score(yt, yp),
+                             f1=f1_score(yt, yp, average="macro"),
+                             rec_prp=recall_score(yt, yp, labels=[6], average="macro")))
+        for R in RESULTS:
+            fold_rows.append(dict(model=name, cond=cond, rep=R["rep"], fold=R["fold"],
+                                  acc=np.mean(R["A"][name][cond] == y_all[R["te"]])))
+perrep = pd.DataFrame(rows)
+perfold = pd.DataFrame(fold_rows)
+
+
+def fold_acc(name, cond):
+    d = perfold[(perfold.model == name) & (perfold.cond == cond)]
+    return d.sort_values(["rep", "fold"]).acc.values
+
+
+tabA = []
+for (name, cond), g in perrep.groupby(["model", "cond"]):
+    p = np.nan if name == REF else corrected_ttest(fold_acc(REF, cond), fold_acc(name, cond))[1]
+    tabA.append(dict(Model=name, Kondisi={"full": "Data lengkap", "nobiopsy": "Belum biopsi"}[cond],
+                     Akurasi=g.acc.mean() * 100,
+                     SD=g.acc.std(ddof=1) * 100 if len(g) > 1 else np.nan,
+                     MacroF1=g.f1.mean(), RecallPRP=g.rec_prp.mean(), p_vs_v3=p))
+tabA = pd.DataFrame(tabA)
+tabA.to_csv(os.path.join(OUT_DIR, "expA_classification.csv"), index=False)
+pivot = tabA.pivot_table(index="Model", columns="Kondisi", values="Akurasi").sort_values("Data lengkap", ascending=False)
+display(pivot.round(2))
+display(tabA.sort_values(["Kondisi", "Akurasi"], ascending=[True, False]).round(4))
+
+# %%
+tests = [("H1 lengkap: vs tanpa group dropout", "full", "Ablasi: tanpa group dropout"),
+         ("H1 belum biopsi: vs klinis saja", "nobiopsy", "DFIV-Net klinis saja"),
+         ("H3 lengkap: vs LR + GD", "full", "LR + dropout + group dropout"),
+         ("H3 belum biopsi: vs LR + GD", "nobiopsy", "LR + dropout + group dropout"),
+         ("Ablasi lengkap: interval dipelajari", "full", "Ablasi: interval dipelajari (v1)"),
+         ("Ablasi belum biopsi: interval dipelajari", "nobiopsy", "Ablasi: interval dipelajari (v1)"),
+         ("Ablasi belum biopsi: tanpa vote dropout", "nobiopsy", "Ablasi: tanpa vote dropout"),
+         ("VFI5, lengkap", "full", "VFI5 (asli)")]
+hyp = []
+for lab, cond, other in tests:
+    a, b = fold_acc(REF, cond), fold_acc(other, cond)
+    hyp.append({"Uji": lab, "v3 (%)": a.mean() * 100, "Pembanding (%)": b.mean() * 100,
+                "Selisih": (a.mean() - b.mean()) * 100, "p": corrected_ttest(a, b)[1]})
+hyp = pd.DataFrame(hyp)
+hyp.to_csv(os.path.join(OUT_DIR, "expA_hypothesis_tests.csv"), index=False)
+display(hyp.round(3))
+
+# %%
+plot_df = tabA.pivot_table(index="Model", columns="Kondisi", values="Akurasi").dropna().sort_values("Belum biopsi")
+yy = np.arange(len(plot_df))
+fig, ax = plt.subplots(figsize=(9, 0.45 * len(plot_df) + 1.2))
+ax.barh(yy + 0.2, plot_df["Data lengkap"], height=0.38, color=GREY, label="Data lengkap (34)")
+ax.barh(yy - 0.2, plot_df["Belum biopsi"], height=0.38,
+        color=[BLUE if n == REF else "#8fb3dc" for n in plot_df.index], label="Belum biopsi (12)")
+for i, (a, b) in enumerate(zip(plot_df["Data lengkap"], plot_df["Belum biopsi"])):
+    ax.text(a + 0.5, i + 0.2, f"{a:.1f}", va="center", fontsize=8)
+    ax.text(b + 0.5, i - 0.2, f"{b:.1f}", va="center", fontsize=8)
+ax.set_yticks(yy); ax.set_yticklabels(plot_df.index); ax.set_xlim(0, 105)
+ax.set_xlabel("Akurasi (%)"); ax.legend(loc="lower right", fontsize=8)
+plt.tight_layout(); savefig("expA_accuracy.png"); plt.show()
+
+# %%
+labels = sorted(CLASS_NAMES)
+names = [CLASS_NAMES[k] for k in labels]
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+for ax, cond, title in [(axes[0], "full", "Data lengkap"), (axes[1], "nobiopsy", "Belum biopsi")]:
+    yt = np.concatenate([y_all[R["te"]] for R in RESULTS if R["rep"] == 0])
+    yp = np.concatenate([R["A"][REF][cond] for R in RESULTS if R["rep"] == 0])
+    cm = pd.DataFrame(confusion_matrix(yt, yp, labels=labels), index=names, columns=names)
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False, ax=ax)
+    ax.set_ylabel("Sebenarnya"); ax.set_xlabel("Prediksi"); ax.set_title(title, loc="left")
+plt.tight_layout(); savefig("confusion_matrix.png"); plt.show()
+
+
+# %% eksperimen B
+def budget_curve(s1, s2, score, y):
+    order = np.argsort(-score, kind="stable")
+    acc = []
+    for b in BUDGETS:
+        pred = s1.copy()
+        idx = order[:int(round(b * len(y)))]
+        pred[idx] = s2[idx]
+        acc.append(np.mean(pred == y))
+    return np.array(acc)
+
+
+_trapz = getattr(np, "trapezoid", None) or np.trapz
+names_B = list(RESULTS[0]["B"].keys())
+curves = {n: [] for n in names_B}
+for R in RESULTS:
+    yt = y_all[R["te"]]
+    for n in names_B:
+        b = R["B"][n]
+        curves[n].append(budget_curve(b["s1"], b["s2"], b["score"], yt))
+curves = {n: np.vstack(v) for n, v in curves.items()}
+aubc = {n: _trapz(c, BUDGETS, axis=1) for n, c in curves.items()}
+
+tabB = []
+for n in names_B:
+    c = curves[n]
+    tabB.append({"Metode": n, "AUBC": aubc[n].mean(), "SD AUBC": aubc[n].std(ddof=1),
+                 "Akurasi@0%": c[:, 0].mean() * 100,
+                 "Akurasi@20%": c[:, BUDGETS.index(0.2)].mean() * 100,
+                 "Akurasi@30%": c[:, BUDGETS.index(0.3)].mean() * 100,
+                 "Akurasi@50%": c[:, BUDGETS.index(0.5)].mean() * 100,
+                 "Akurasi@100%": c[:, -1].mean() * 100,
+                 "p vs usulan": np.nan if n == REFB else corrected_ttest(aubc[REFB], aubc[n])[1]})
+tabB = pd.DataFrame(tabB).sort_values("AUBC", ascending=False)
+tabB.to_csv(os.path.join(OUT_DIR, "expB_deferral.csv"), index=False)
+display(tabB.round(4))
+
+# %%
+style = {REFB: dict(color=BLUE, lw=2.8, zorder=5),
+         "COINS-style (2 LR + conformal)": dict(color="#d0621f", lw=2),
+         "Acak": dict(color="#bbbbbb", lw=1.2, ls=":")}
+dashes = itertools.cycle(["-", "--", "-.", (0, (5, 1, 1, 1))])
+xb = np.array(BUDGETS) * 100
+fig, ax = plt.subplots(figsize=(8.5, 5))
+for n in names_B:
+    st = style.get(n, dict(color=GREY, lw=1.3, alpha=0.9, ls=next(dashes)))
+    ax.plot(xb, curves[n].mean(0) * 100, label=f"{n} (AUBC {aubc[n].mean():.4f})", **st)
+ax.set_xlabel("Pasien yang dibiopsi (%)"); ax.set_ylabel("Akurasi (%)")
+ax.legend(fontsize=7.5, loc="lower right"); ax.set_ylim(min(80, ax.get_ylim()[0]), 100.5)
+plt.tight_layout(); savefig("expB_budget_curve.png"); plt.show()
+
+# %%
+op = []
+for tau in TAUS:
+    for rep in range(CFG["n_repeats"]):
+        yt, pred, bio = [], [], []
+        for R in RESULTS:
+            if R["rep"] != rep:
+                continue
+            b = R["B"][REFB]
+            refer = b["pmax"] < tau
+            pred.append(np.where(refer, b["s2"], b["s1"]))
+            bio.append(refer)
+            yt.append(y_all[R["te"]])
+        yt, pred, bio = map(np.concatenate, (yt, pred, bio))
+        nb = ~bio
+        op.append(dict(tau=tau, rep=rep, biopsy_rate=bio.mean() * 100, acc=np.mean(pred == yt) * 100,
+                       err_no_biopsy=np.mean(pred[nb] != yt[nb]) * 100 if nb.any() else np.nan))
+op = pd.DataFrame(op).groupby("tau").mean(numeric_only=True).drop(columns="rep")
+op.columns = ["% dibiopsi", "Akurasi (%)", "Salah tanpa biopsi (%)"]
+op.to_csv(os.path.join(OUT_DIR, "expB_tau_operating_points.csv"))
+display(op.round(2))
+
+TAU_SHOW = 0.90
+ys = np.concatenate([y_all[R["te"]] for R in RESULTS])
+ref = np.concatenate([R["B"][REFB]["pmax"] < TAU_SHOW for R in RESULTS])
+print(f"dirujuk per penyakit (tau={TAU_SHOW}):")
+print((pd.Series(ref).groupby(pd.Series(ys).map(CLASS_NAMES)).mean() * 100).round(1))
+
+
+# %%
+def ece(prob, correct, bins=10):
+    e = 0.0
+    edges = np.linspace(0, 1, bins + 1)
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (prob > lo) & (prob <= hi)
+        if m.any():
+            e += m.mean() * abs(prob[m].mean() - correct[m].mean())
+    return e
+
+
+pmax = np.concatenate([R["B"][REFB]["pmax"] for R in RESULTS])
+c1 = np.concatenate([R["B"][REFB]["s1"] == y_all[R["te"]] for R in RESULTS]).astype(float)
+print(f"ECE {ece(pmax, c1):.3f} | Brier {np.mean((pmax - c1) ** 2):.3f}")
+if RUN_DEFER_ABLATION:
+    Dv = np.concatenate([R["B"]["Ablasi: + kepala rujuk D(x)"]["D"] for R in RESULTS])
+    c2 = np.concatenate([R["B"][REFB]["s2"] == y_all[R["te"]] for R in RESULTS]).astype(float)
+    print(f"D(x): {Dv.min():.3f}-{Dv.max():.3f} | akurasi pasca-biopsi {c2.mean() * 100:.1f}%")
+
+# %% overfitting & learning curve
+gap = pd.DataFrame([dict(model=n,
+                         train_full=R["train_acc"][n][0],
+                         test_full=np.mean(R["A"][n]["full"] == y_all[R["te"]]),
+                         train_nobiopsy=R["train_acc"][n][1],
+                         test_nobiopsy=np.mean(R["A"][n]["nobiopsy"] == y_all[R["te"]]))
+                    for R in RESULTS for n in R["train_acc"]]).groupby("model").mean() * 100
+gap["gap_full"] = gap.train_full - gap.test_full
+gap["gap_nobiopsy"] = gap.train_nobiopsy - gap.test_nobiopsy
+display(gap.round(2))
+
+LC_MODELS = [(REF, BLUE, lambda sd: make_dfiv(RHO_DEFAULT, sd)),
+             ("LR + dropout + group dropout", GREY, lambda sd: DropoutAug(make_lr, rho=RHO_DEFAULT, seed=sd))]
+
+
+def lc_job(frac, r, k, tr, te):
+    torch.set_num_threads(1)
+    sd = 1000 * r + k
+    rng = np.random.RandomState(sd)
+    sub = tr if frac >= 1 else train_test_split(tr, train_size=frac, stratify=y_all[tr],
+                                                random_state=rng.randint(1e6))[0]
+    out = []
+    for name, _, mk in LC_MODELS:
+        m = mk(sd).fit(X_all[sub], y_all[sub])
+        out.append(dict(model=name, frac=frac,
+                        train_full=np.mean(m.predict(X_all[sub]) == y_all[sub]),
+                        train_nobiopsy=np.mean(m.predict(hide_histo(X_all[sub])) == y_all[sub]),
+                        full=np.mean(m.predict(X_all[te]) == y_all[te]),
+                        nobiopsy=np.mean(m.predict(hide_histo(X_all[te])) == y_all[te])))
+    return out
+
+
+lc_raw = Parallel(n_jobs=N_JOBS)(delayed(lc_job)(f, *sp) for f in [0.25, 0.5, 0.75, 1.0]
+                                 for sp in outer_splits(CFG["lc_repeats"]))
+lc_raw = pd.DataFrame([x for l in lc_raw for x in l])
+lc_raw.to_csv(os.path.join(OUT_DIR, "learning_curve_raw.csv"), index=False)
+lc_mean = lc_raw.groupby(["model", "frac"]).mean() * 100
+lc_sd = lc_raw.groupby(["model", "frac"]).std() * 100
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.4))
+for ax, cond, title in [(axes[0], "full", "Data lengkap"), (axes[1], "nobiopsy", "Belum biopsi")]:
+    for name, col, _ in LC_MODELS:
+        m, sdv = lc_mean.loc[name], lc_sd.loc[name]
+        x = m.index * 100
+        ax.plot(x, m[cond], marker="o", color=col, lw=2, label=f"{name} (uji)")
+        ax.fill_between(x, m[cond] - sdv[cond], m[cond] + sdv[cond], color=col, alpha=0.12)
+        ax.plot(x, m["train_" + cond], ls="--", color=col, lw=1.2, label=f"{name} (latih)")
+    ax.set_title(title, loc="left")
+    ax.set_xlabel("Data latih dipakai (%)"); ax.set_ylabel("Akurasi (%)")
+axes[1].legend(fontsize=7.5, loc="lower right")
+plt.tight_layout(); savefig("learning_curve.png"); plt.show()
+
+display((lc_mean["train_nobiopsy"] - lc_mean["nobiopsy"]).unstack("frac").round(2))
+
+# %% interpretasi (model final, semua data)
+final = make_dfiv(RHO_DEFAULT, SEED).fit(X_all, y_all)
+w = pd.Series(final.feature_weights(), index=FEATURES).sort_values(ascending=False)
+w.to_csv(os.path.join(OUT_DIR, "feature_weights.csv"))
+
+top = w.head(15)[::-1]
+fig, ax = plt.subplots(figsize=(8, 5.5))
+ax.barh(top.index, top.values * 100, color=[BLUE if c in HISTO_NAMES else ORANGE for c in top.index])
+ax.axvline(100 / len(FEATURES), color="black", ls="--", lw=1)
+ax.text(100 / len(FEATURES), -1.2, " uniform (VFI5)", fontsize=8)
+ax.set_xlabel("Bobot fitur (%)")
+plt.tight_layout(); savefig("interpret_weights.png"); plt.show()
+
+# %%
+grid = np.linspace(0, 3, 61)
+fig, axes = plt.subplots(1, 3, figsize=(14, 3.6), sharey=True)
+for ax, f in zip(axes, w.index[:3]):
+    P = final.vote_profile(FEATURES.index(f), grid)
+    for k in range(6):
+        ax.plot(grid, P[:, k], color=pal[k], lw=2, label=CLASS_NAMES[k + 1])
+    ax.set_title(f, loc="left", fontsize=10); ax.set_xlabel("skor")
+axes[0].set_ylabel("porsi vote")
+axes[-1].legend(fontsize=7, loc="upper left", bbox_to_anchor=(1, 1))
+plt.tight_layout(); savefig("interpret_vote_profiles.png"); plt.show()
+
+# %% contoh pasien yang dirujuk
+Xnb = hide_histo(X_all)
+P_all = final.predict_proba(Xnb)
+i = int(np.argmin(P_all.max(1)))
+top2 = np.argsort(-P_all[i])[:2]
+contrib = final.contributions(Xnb[i])
+diff = pd.Series(contrib[:, top2[0]] - contrib[:, top2[1]], index=FEATURES)[CLIN_NAMES]
+
+print(f"pasien #{i}, label asli: {CLASS_NAMES[y_all[i]]}")
+print(f"tahap 1: {CLASS_NAMES[final.classes_[top2[0]]]} {P_all[i, top2[0]]:.2f} vs "
+      f"{CLASS_NAMES[final.classes_[top2[1]]]} {P_all[i, top2[1]]:.2f}")
+print("rujuk biopsi" if P_all[i].max() < TAU_SHOW else "langsung diagnosis")
+print(diff.reindex(diff.abs().sort_values(ascending=False).index).head(6).round(4))
+print("setelah biopsi:", CLASS_NAMES[final.predict(X_all[i:i + 1])[0]])
+
+# %% ringkasan
+op90 = op.loc[TAU_SHOW]
+summary = {
+    "mode": MODE,
+    "n_folds": len(RESULTS),
+    "acc_full": float(pivot.loc[REF, "Data lengkap"]),
+    "acc_nobiopsy": float(pivot.loc[REF, "Belum biopsi"]),
+    "AUBC_usulan": float(aubc[REFB].mean()),
+    "AUBC_dua_model": float(aubc["Dua DFIV-Net terpisah + ambang"].mean()),
+    "AUBC_COINS": float(aubc["COINS-style (2 LR + conformal)"].mean()),
+    "p_vs_COINS": float(corrected_ttest(aubc[REFB], aubc["COINS-style (2 LR + conformal)"])[1]),
+    "p_vs_dua_model": float(corrected_ttest(aubc[REFB], aubc["Dua DFIV-Net terpisah + ambang"])[1]),
+    f"biopsi_tau{TAU_SHOW}": float(op90["% dibiopsi"]),
+    f"akurasi_tau{TAU_SHOW}": float(op90["Akurasi (%)"]),
+}
+pd.Series(summary).to_csv(os.path.join(OUT_DIR, "summary.csv"))
+for k_, v_ in summary.items():
+    print(f"{k_:20s}: {v_:.4f}" if isinstance(v_, float) else f"{k_:20s}: {v_}")
